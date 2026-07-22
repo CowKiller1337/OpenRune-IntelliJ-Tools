@@ -2,7 +2,6 @@ package io.blurite.rscm.language
 
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.util.io.FileUtilRt
-import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.patterns.PlatformPatterns
 import com.intellij.psi.*
 import com.intellij.util.ProcessingContext
@@ -156,10 +155,7 @@ class RSCMReferenceContributor : PsiReferenceContributor() {
     ): Array<PsiReference> {
         val project = element.project
         if (!RSCMUtil.isValidPrefix(project, prefix)) return PsiReference.EMPTY_ARRAY
-        val path = RSCMUtil.constructPath(project, prefix) ?: return PsiReference.EMPTY_ARRAY
-        val vf = VirtualFileManager.getInstance().refreshAndFindFileByNioPath(path) ?: return PsiReference.EMPTY_ARRAY
-        val rscmFile =
-            PsiManager.getInstance(element.project).findFile(vf) as? RSCMFile ?: return PsiReference.EMPTY_ARRAY
+        val rscmFile = RSCMUtil.getOrCreateRSCMFile(project, prefix) ?: return PsiReference.EMPTY_ARRAY
         if (value.isEmpty()) return PsiReference.EMPTY_ARRAY
         return arrayOf(RSCMReference(rscmFile, element, textRange))
     }

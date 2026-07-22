@@ -6,13 +6,10 @@ import com.intellij.lang.annotation.Annotator
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.editor.DefaultLanguageHighlighterColors
 import com.intellij.openapi.util.TextRange
-import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.psi.PsiElement
-import com.intellij.psi.PsiManager
 import io.blurite.rscm.language.RSCMSyntaxHighlighter
 import io.blurite.rscm.language.RSCMUtil
 import io.blurite.rscm.language.RscmCreatePropertyQuickFix
-import io.blurite.rscm.language.psi.RSCMFile
 
 /**
  * @author Chris

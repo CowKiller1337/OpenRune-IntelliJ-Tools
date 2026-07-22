@@ -31,7 +31,7 @@ object RSCMElementFactory {
         name: String,
         value: String,
     ): RSCMProperty? {
-        val file = createFile(project, "$name:$value")
+        val file = createFile(project, "$name=$value")
         return file.firstChild as RSCMProperty?
     }
 

@@ -42,6 +42,9 @@ class AlterConstantProvider(private val project: Project) : RSCMProvider {
     // Cache PSI properties per prefix to avoid recreating them
     // Format: prefix -> List<RSCMProperty>
     private val cachedProperties = mutableMapOf<String, List<RSCMProperty>>()
+
+    // Keyed lookup cache: prefix -> (key -> properties)
+    private val cachedPropertiesByKey = mutableMapOf<String, Map<String?, List<RSCMProperty>>>()
     
     // Track mappings directories for file watching
     private val mappingsDirectories: List<String>
@@ -138,6 +141,7 @@ class AlterConstantProvider(private val project: Project) : RSCMProvider {
             // Clear cached PSI properties - they'll be recreated on next access
             synchronized(cachedProperties) {
                 cachedProperties.clear()
+                cachedPropertiesByKey.clear()
             }
             
             // Clear file manager's temp file cache as well
@@ -422,9 +426,20 @@ class AlterConstantProvider(private val project: Project) : RSCMProvider {
         // Store in cache (with synchronization)
         synchronized(cachedProperties) {
             cachedProperties[prefix] = properties
+            cachedPropertiesByKey[prefix] = properties.groupBy { it.key }
         }
         
         return properties
+    }
+
+    private fun getCachedPropertiesByKey(prefix: String): Map<String?, List<RSCMProperty>> {
+        synchronized(cachedProperties) {
+            cachedPropertiesByKey[prefix]?.let { return it }
+        }
+        getCachedProperties(prefix)
+        synchronized(cachedProperties) {
+            return cachedPropertiesByKey[prefix] ?: emptyMap()
+        }
     }
     
     override fun getAllProperties(prefix: String): List<RSCMProperty> {
@@ -435,8 +450,7 @@ class AlterConstantProvider(private val project: Project) : RSCMProvider {
     
     override fun getProperties(prefix: String, key: String): List<RSCMProperty> {
         if (!datData.containsKey(prefix)) return emptyList()
-        // Filter from cached properties - very fast, no PSI operations
-        return getCachedProperties(prefix).filter { it.key == key }
+        return getCachedPropertiesByKey(prefix)[key].orEmpty()
     }
     
     override fun supportsPrefix(prefix: String): Boolean {

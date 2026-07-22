@@ -22,6 +22,7 @@
         <!-- Persistence -->
         <projectConfigurable instance="io.blurite.rscm.settings.RSCMProjectSettingsConfigurable"
                              displayName="OpenRune Settings"/>
+        <notificationGroup id="OpenRune" displayType="BALLOON"/>
         <lang.elementManipulator forClass="io.blurite.rscm.language.psi.RSCMProperty"
                                  implementationClass="io.blurite.rscm.language.RSCMPropertyManipulator"/>
 
@@ -76,6 +77,21 @@
     </extensions>
 
     <actions>
-        <!-- Add your actions here -->
+        <group id="OpenRune.Menu"
+               text="OpenRune"
+               popup="true">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+
+            <action id="OpenRune.GenerateAuto"
+                    class="io.blurite.rscm.language.action.ResetToAutoGenerateAction"
+                    text="Reset to Auto Generate"
+                    description="Set assigned mapping IDs to -1 so they will be auto-generated"/>
+
+            <action id="OpenRune.CreateMissingGamevals"
+                    class="io.blurite.rscm.language.action.CreateMissingGamevalsAction"
+                    text="Create Missing Gamevals"
+                    description="Create unresolved prefix.key entries as key=-1"/>
+        </group>
     </actions>
 </idea-plugin>
