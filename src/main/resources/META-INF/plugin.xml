@@ -54,9 +54,35 @@
                                  implementationClass="io.blurite.rscm.language.RSCMRefactoringSupportProvider"/>
         <lang.namesValidator language="RuneScape Config Mapping"
                              implementationClass="io.blurite.rscm.language.RSCMNamesValidator"/>
-        <lookup.charFilter implementation="io.blurite.rscm.language.completion.RSCMCompletionCharFilter"
+        <completion.charFilter implementation="io.blurite.rscm.language.completion.RSCMCompletionCharFilter"
                            order="first"/>
         <psi.referenceContributor implementation="io.blurite.rscm.language.RSCMReferenceContributor"/>
+
+        <!-- RunePack (.rp) -->
+        <fileType name="RunePack" implementationClass="dev.openrune.runepack.RunePackFileType"
+                  language="RunePack" fieldName="INSTANCE" extensions="rp"/>
+        <lang.parserDefinition language="RunePack"
+                               implementationClass="dev.openrune.runepack.RunePackParserDefinition"/>
+        <lang.syntaxHighlighterFactory language="RunePack"
+                                       implementationClass="dev.openrune.runepack.RunePackSyntaxHighlighterFactory"/>
+        <lang.commenter language="RunePack"
+                        implementationClass="dev.openrune.runepack.RunePackCommenter"/>
+        <annotator language="RunePack"
+                   implementationClass="dev.openrune.runepack.RunePackAnnotator"/>
+        <completion.contributor language="RunePack"
+                                implementationClass="dev.openrune.runepack.RunePackCompletionContributor"/>
+        <psi.referenceContributor language="RunePack"
+                                 implementation="dev.openrune.runepack.RunePackReferenceContributor"/>
+        <lang.findUsagesProvider language="RunePack"
+                                 implementationClass="dev.openrune.runepack.RunePackFindUsagesProvider"/>
+        <lang.documentationProvider language="RunePack"
+                                    implementationClass="dev.openrune.runepack.RunePackDocumentationProvider"/>
+        <lang.formatter language="RunePack"
+                        implementationClass="dev.openrune.runepack.RunePackFormattingModelBuilder"/>
+        <lang.braceMatcher language="RunePack"
+                           implementationClass="dev.openrune.runepack.RunePackBraceMatcher"/>
+        <langCodeStyleSettingsProvider
+                implementation="dev.openrune.runepack.RunePackLanguageCodeStyleSettingsProvider"/>
 
         <!-- Custom .dat file editor -->
         <fileEditorProvider implementation="io.blurite.rscm.language.DatFileEditorProvider"/>
@@ -92,6 +118,18 @@
                     class="io.blurite.rscm.language.action.CreateMissingGamevalsAction"
                     text="Create Missing Gamevals"
                     description="Create unresolved prefix.key entries as key=-1"/>
+
+            <action id="OpenRune.NewRunePack"
+                    class="dev.openrune.runepack.CreateRunePackFileAction"
+                    text="New RunePack Script"
+                    description="Create a RunePack (.rp) cache pack script"/>
         </group>
+
+        <action id="OpenRune.NewRunePack.NewGroup"
+                class="dev.openrune.runepack.CreateRunePackFileAction"
+                text="RunePack Script"
+                description="Create a RunePack (.rp) cache pack script">
+            <add-to-group group-id="NewGroup" anchor="before" relative-to-action="NewFromTemplate"/>
+        </action>
     </actions>
 </idea-plugin>
