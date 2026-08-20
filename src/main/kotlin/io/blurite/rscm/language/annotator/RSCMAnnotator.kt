@@ -32,9 +32,6 @@ abstract class RSCMAnnotator : Annotator {
         val prefix = value.substringAfter("\"").substringBefore(RSCM_SEPARATOR_STR)
         val project = element.project
         if (!RSCMUtil.isValidPrefix(project, prefix)) return
-        
-        // Get or create RSCM file (handles both file-based and map-only prefixes)
-        val rscmFile = RSCMUtil.getOrCreateRSCMFile(project, prefix) ?: return
 
         // Define the text ranges (start is inclusive, end is exclusive)
         // "prefix:key"
@@ -58,9 +55,8 @@ abstract class RSCMAnnotator : Annotator {
 
         // Highlight key
         val key = value.substringAfter(RSCM_SEPARATOR_STR).substringBefore("\"")
-        // Use provider system to check all sources (files and maps)
-        val properties = RSCMUtil.findPropertiesFromProviders(rscmFile, key)
-        if (properties.isEmpty()) {
+        // Existence check only - resolves against the raw maps, so highlighting never builds gameval PSI.
+        if (!RSCMUtil.hasMapping(project, prefix, key)) {
             if (key.isEmpty() || key.contains("$")) {
                 return
             }
@@ -71,7 +67,7 @@ abstract class RSCMAnnotator : Annotator {
                 .withFix(RscmCreatePropertyQuickFix(prefix, key))
                 .create()
         } else {
-            // Found at least one property, force the text attributes to RSCM syntax value character
+            // Mapping resolved, force the text attributes to RSCM syntax value character
             holder
                 .newSilentAnnotation(HighlightSeverity.INFORMATION)
                 .range(keyRange)

@@ -6,15 +6,20 @@ import com.intellij.openapi.util.TextRange
 import com.intellij.psi.*
 import dev.openrune.language.AlterConstantProvider
 import dev.openrune.language.AlterConstantResolveResult
-import io.blurite.rscm.language.psi.RSCMFile
-import io.blurite.rscm.language.psi.RSCMProperty
+import io.blurite.rscm.language.provider.RSCMProviderManager
 
 /**
+ * Reference from a `prefix.key` literal to the RSCM property it maps to.
+ *
+ * The reference only stores the prefix, not the backing file: references are created for every matching
+ * literal in every open file, while resolution happens on demand. Holding a prefix means a file full of
+ * gamevals costs nothing until something is actually clicked, completed or searched.
+ *
  * @author Chris
  * @since 12/4/2020
  */
 class RSCMReference(
-    val file: RSCMFile,
+    private val prefix: String,
     element: PsiElement,
     textRange: TextRange,
 ) : PsiReferenceBase<PsiElement>(element, textRange),
@@ -22,36 +27,35 @@ class RSCMReference(
     private val key = getKey()
 
     override fun multiResolve(incompleteCode: Boolean): Array<ResolveResult> {
-        // Use provider system to get properties from all sources
-        val properties = RSCMUtil.findPropertiesFromProviders(file, key)
-        val results = mutableListOf<ResolveResult>()
         val project = element.project
-        
+        val properties = RSCMProviderManager.getInstance(project).getProperties(prefix, key)
+        if (properties.isEmpty()) return ResolveResult.EMPTY_ARRAY
+
+        val alterProvider = AlterConstantProvider.getInstance(project)
+        val alterData = alterProvider.getHardcodedDataForPrefix(prefix)
+        val results = ArrayList<ResolveResult>(properties.size)
+
         for (property in properties) {
-            // Check if this is an Alter constant-based property (from temp file)
-            val containingFile = property.containingFile
-            val fileName = containingFile.name
-            
-            if (fileName.startsWith("temp_") && fileName.endsWith(".rscm")) {
-                // This is an Alter constant property - check if it's from TOML or .dat
-                val prefix = fileName.removePrefix("temp_").removeSuffix(".rscm")
-                val alterProvider = AlterConstantProvider.getInstance(project)
-                val alterData = alterProvider.getHardcodedDataForPrefix(prefix)
-                
-                if (alterData != null) {
-                    // Check if this specific key comes from a TOML file or .dat file
-                    val propertyKey = property.key
-                    val tomlSourceFile = alterProvider.getTomlSourceFile(prefix, propertyKey)
-                    val datSourceInfo = alterProvider.getDatSourceFile(prefix, propertyKey)
-                    val datSourceFile = datSourceInfo?.first
-                    val datTableName = datSourceInfo?.second
-                    results.add(AlterConstantResolveResult(property, prefix, alterData, tomlSourceFile, datSourceFile, datTableName))
-                    continue
-                }
+            // Alter constant properties live in a temp_<prefix>.rscm light file and navigate to the .dat
+            // viewer or the backing TOML instead of to themselves.
+            val isAlterProperty = alterData != null && property.containingFile?.name.isAlterTempFile()
+            if (isAlterProperty) {
+                val propertyKey = property.key
+                val tomlSourceFile = alterProvider.getTomlSourceFile(prefix, propertyKey)
+                val datSourceInfo = alterProvider.getDatSourceFile(prefix, propertyKey)
+                results.add(
+                    AlterConstantResolveResult(
+                        property,
+                        prefix,
+                        alterData!!,
+                        tomlSourceFile,
+                        datSourceInfo?.first,
+                        datSourceInfo?.second,
+                    ),
+                )
+            } else {
+                results.add(PsiElementResolveResult(property))
             }
-            
-            // Regular file-based property
-            results.add(PsiElementResolveResult(property))
         }
         return results.toTypedArray()
     }
@@ -61,42 +65,44 @@ class RSCMReference(
         return if (resolveResults.size == 1) resolveResults.first().element else null
     }
 
+    /**
+     * Completion variants are built from the raw mappings. A prefix can hold tens of thousands of keys, so
+     * turning each one into a PSI element just to show it in the lookup is the single most expensive thing
+     * completion used to do here.
+     */
     override fun getVariants(): Array<Any?> {
-        // Use provider system to get properties from all sources
-        val properties: List<RSCMProperty> = RSCMUtil.findPropertiesFromProviders(file)
-        val variants: MutableList<LookupElement> = ArrayList()
         val project = element.project
+        val manager = RSCMProviderManager.getInstance(project)
         val alterProvider = AlterConstantProvider.getInstance(project)
-        
-        for (property in properties) {
-            if (property.key != null && property.key!!.isNotEmpty()) {
-                val fileName = property.containingFile?.name ?: "provider"
-                // Determine icon based on source
-                val icon: javax.swing.Icon
-                val isAlterConstantProperty = fileName.startsWith("temp_") && fileName.endsWith(".rscm")
-                
-                if (isAlterConstantProperty) {
-                    // Check if it's from TOML or .dat (check specific key if available)
-                    val prefix = fileName.removePrefix("temp_").removeSuffix(".rscm")
-                    val propertyKey = property.key
-                    val isFromToml = alterProvider.getTomlSourceFile(prefix, propertyKey) != null
-                    icon = if (isFromToml) RSCMIcons.FILE else RSCMIcons.MAP
-                } else {
-                    // Regular .rscm file
-                    icon = RSCMIcons.FILE
-                }
-                
-                variants.add(
-                    LookupElementBuilder
-                        .create(property)
-                        .withIcon(icon)
-                        .withTailText(" ${property.value}")
-                        .withTypeText(fileName),
-                )
+        val keys = manager.getKeys(prefix)
+        val variants = ArrayList<LookupElement>(keys.size)
+
+        for (candidate in keys) {
+            if (candidate.isEmpty()) continue
+            val tomlSource = alterProvider.getTomlSourceFile(prefix, candidate)
+            val datSource = if (tomlSource == null) alterProvider.getDatSourceFile(prefix, candidate) else null
+            val icon = if (datSource != null) RSCMIcons.MAP else RSCMIcons.FILE
+            val typeText = when {
+                tomlSource != null -> tomlSource.fileName()
+                datSource != null -> datSource.first.fileName()
+                else -> "$prefix.${RSCMFileType.INSTANCE.defaultExtension}"
             }
+
+            variants.add(
+                LookupElementBuilder
+                    .create(candidate)
+                    .withIcon(icon)
+                    .withTailText(" ${manager.getValue(prefix, candidate)}")
+                    .withTypeText(typeText),
+            )
         }
         return variants.toTypedArray()
     }
+
+    private fun String?.isAlterTempFile(): Boolean =
+        this != null && startsWith("temp_") && endsWith(".${RSCMFileType.INSTANCE.defaultExtension}")
+
+    private fun String.fileName(): String = substringAfterLast('/').substringAfterLast('\\')
 
     private fun getKey() =
         if (element is PsiFile) {

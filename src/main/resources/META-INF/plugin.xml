@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>dev.openrune</id>
     <name>OpenRune</name>
-    <version>1.0.0</version>
+    <version>1.1</version>
     <vendor email="runetools8@gmail.com" url="https://openrune.dev/">OpenRune</vendor>
     <description><![CDATA[
         OpenRune is a comprehensive suite of tools and utilities tailored for the Old School RuneScape (OSRS) community. It provides advanced functionalities for interacting with the OpenRune FileStore, making development and data analysis easier for OSRS-related projects.

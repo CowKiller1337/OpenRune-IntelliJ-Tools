@@ -199,8 +199,7 @@ class RunePackAnnotator : Annotator {
         if (idents.size >= 2) {
             val tableLeaf = idents[1]
             val table = tableLeaf.text
-            val tableProps = mgr.getProperties("dbtable", table)
-            if (tableProps.isEmpty()) {
+            if (!mgr.containsKey("dbtable", table)) {
                 holder
                     .newAnnotation(HighlightSeverity.ERROR, "Unknown db table '$table'")
                     .range(tableLeaf.textRange)
@@ -219,8 +218,7 @@ class RunePackAnnotator : Annotator {
             val table = idents[1].text
             val columnLeaf = idents[2]
             val column = columnLeaf.text
-            val colProps = mgr.getProperties("dbcol", "$table:$column")
-            if (colProps.isEmpty()) {
+            if (!mgr.containsKey("dbcol", "$table:$column")) {
                 holder
                     .newAnnotation(
                         HighlightSeverity.ERROR,

@@ -6,6 +6,7 @@ import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.project.Project
 import io.blurite.rscm.language.RSCMFileIndex
+import io.blurite.rscm.language.util.toMap
 import java.io.File
 
 @Service(Service.Level.PROJECT)
@@ -26,6 +27,15 @@ class RSCMProjectSettings(
 
     @Volatile
     private var cachedSettingsFilePath: String? = null
+
+    @Volatile
+    private var cachedStampCheckedAt: Long = 0L
+
+    @Volatile
+    private var cachedReferentialSource: String? = null
+
+    @Volatile
+    private var cachedReferentialMap: Map<String, String> = emptyMap()
 
     override fun getState(): RSCMProjectSettingsState = state
 
@@ -95,15 +105,22 @@ class RSCMProjectSettings(
     fun getEffectiveSettings(): EffectiveSettings {
         val settingsFile = settingsFilePath
         if (settingsFile.isNotEmpty()) {
+            val cached = cachedEffectiveSettings
+            val cacheMatchesFile =
+                cached != null && cached.isFromSettingsFile && cachedSettingsFilePath == settingsFile
+
+            // This runs per literal per highlighting pass. Re-stat'ing the settings file every time is
+            // thousands of syscalls a keystroke, so a fresh stamp check is only worth doing periodically.
+            val now = System.currentTimeMillis()
+            if (cacheMatchesFile && now - cachedStampCheckedAt < STAMP_CHECK_INTERVAL_MS) {
+                return cached!!
+            }
+
             val file = File(settingsFile)
             val stamp = if (file.isFile) file.lastModified() else -1L
-            val cached = cachedEffectiveSettings
-            if (cached != null &&
-                cached.isFromSettingsFile &&
-                cachedSettingsFilePath == settingsFile &&
-                cachedSettingsFileStamp == stamp
-            ) {
-                return cached
+            cachedStampCheckedAt = now
+            if (cacheMatchesFile && cachedSettingsFileStamp == stamp) {
+                return cached!!
             }
 
             val parsed = RSCMSettingsFileParser.parseSettingsFile(settingsFile)
@@ -140,10 +157,25 @@ class RSCMProjectSettings(
         return effective
     }
 
+    /**
+     * Referential mappings parsed into a lookup map, re-parsed only when the raw setting changes.
+     */
+    fun referentialMappingsMap(): Map<String, String> {
+        val raw = state.referentialMappings
+        if (cachedReferentialSource == raw) return cachedReferentialMap
+        val parsed = raw.toMap()
+        cachedReferentialMap = parsed
+        cachedReferentialSource = raw
+        return parsed
+    }
+
     private fun invalidateCaches() {
         cachedEffectiveSettings = null
         cachedSettingsFilePath = null
         cachedSettingsFileStamp = -1L
+        cachedStampCheckedAt = 0L
+        cachedReferentialSource = null
+        cachedReferentialMap = emptyMap()
         if (!project.isDisposed) {
             project.getServiceIfCreated(RSCMFileIndex::class.java)?.invalidate()
         }
@@ -158,6 +190,8 @@ class RSCMProjectSettings(
     )
 
     companion object {
+        private const val STAMP_CHECK_INTERVAL_MS = 500L
+
         fun getInstance(project: Project): RSCMProjectSettings = project.getService(RSCMProjectSettings::class.java)
     }
 }

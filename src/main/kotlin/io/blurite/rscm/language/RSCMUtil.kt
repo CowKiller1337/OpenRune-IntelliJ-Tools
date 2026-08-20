@@ -12,7 +12,6 @@ import dev.openrune.language.AlterConstantProvider
 import io.blurite.rscm.language.provider.RSCMProviderManager
 import io.blurite.rscm.language.psi.RSCMFile
 import io.blurite.rscm.language.psi.RSCMProperty
-import io.blurite.rscm.language.util.toMap
 import io.blurite.rscm.settings.RSCMProjectSettings
 import java.nio.file.Path
 
@@ -22,26 +21,78 @@ import java.nio.file.Path
  */
 object RSCMUtil {
     /**
+     * Everything callers ask of one RSCM file, computed in a single tree walk and cached on the file so it
+     * dies with it. A gameval prefix can hold tens of thousands of properties, so neither the flat list nor
+     * the key list is rebuilt per call.
+     */
+    private class PropertyIndex(
+        val all: List<RSCMProperty>,
+        val byKey: Map<String?, List<RSCMProperty>>,
+        val keys: Collection<String>,
+    )
+
+    /**
      * Searches the specified RSCM file for the RSCM property with the given key.
      */
     @JvmStatic
     fun findProperties(
         file: RSCMFile,
         key: String,
-    ): List<RSCMProperty> = propertiesByKey(file)[key].orEmpty()
+    ): List<RSCMProperty> = propertyIndex(file).byKey[key].orEmpty()
 
     @JvmStatic
-    fun findProperties(file: RSCMFile): List<RSCMProperty> {
-        return propertiesByKey(file).values.flatten()
-    }
+    fun findProperties(file: RSCMFile): List<RSCMProperty> = propertyIndex(file).all
 
-    private fun propertiesByKey(file: RSCMFile): Map<String?, List<RSCMProperty>> {
+    /**
+     * Every declared key in the file, without exposing the property elements themselves.
+     */
+    @JvmStatic
+    fun findPropertyKeys(file: RSCMFile): Collection<String> = propertyIndex(file).keys
+
+    private fun propertyIndex(file: RSCMFile): PropertyIndex {
         return CachedValuesManager.getCachedValue(file) {
             val properties = PsiTreeUtil.getChildrenOfType(file, RSCMProperty::class.java) ?: emptyArray()
             val byKey = properties.groupBy { it.key }
-            CachedValueProvider.Result.create(byKey, file)
+            val keys = byKey.keys.filterNotNull()
+            CachedValueProvider.Result.create(PropertyIndex(properties.asList(), byKey, keys), file)
         }
     }
+
+    /**
+     * Whether any enabled provider maps `prefix.key`. Never builds PSI for map-backed providers, so this is
+     * safe to call from annotators and folding on every keystroke.
+     */
+    fun hasMapping(
+        project: Project,
+        prefix: String,
+        key: String,
+    ): Boolean = RSCMProviderManager.getInstance(project).containsKey(prefix, key)
+
+    /**
+     * The value `prefix.key` maps to, or null if unmapped. Never builds PSI for map-backed providers.
+     */
+    fun mappingValue(
+        project: Project,
+        prefix: String,
+        key: String,
+    ): String? = RSCMProviderManager.getInstance(project).getValue(prefix, key)
+
+    /**
+     * How many enabled providers map `prefix.key`.
+     */
+    fun mappingCount(
+        project: Project,
+        prefix: String,
+        key: String,
+    ): Int = RSCMProviderManager.getInstance(project).resolveCount(prefix, key)
+
+    /**
+     * Every key mapped under [prefix]. Never builds PSI for map-backed providers.
+     */
+    fun mappingKeys(
+        project: Project,
+        prefix: String,
+    ): Collection<String> = RSCMProviderManager.getInstance(project).getKeys(prefix)
 
     /**
      * Check if a prefix is valid by checking the file system directly.
@@ -213,16 +264,10 @@ object RSCMUtil {
     fun isReferentialMapping(
         project: Project,
         prefix: String,
-    ): Boolean {
-        val settings = RSCMProjectSettings.getInstance(project)
-        return prefix in settings.referentialMappings.toMap()
-    }
+    ): Boolean = prefix in RSCMProjectSettings.getInstance(project).referentialMappingsMap()
 
     fun getMappingReference(
         project: Project,
         prefix: String,
-    ): String {
-        val settings = RSCMProjectSettings.getInstance(project)
-        return settings.referentialMappings.toMap()[prefix]!!
-    }
+    ): String = RSCMProjectSettings.getInstance(project).referentialMappingsMap()[prefix]!!
 }

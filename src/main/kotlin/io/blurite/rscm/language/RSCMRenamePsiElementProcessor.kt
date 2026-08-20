@@ -80,12 +80,8 @@ class RSCMRenamePsiElementProcessor : RenamePsiElementProcessor() {
     ): PsiReference? {
         val project = element.project
         if (!RSCMUtil.isValidPrefix(project, prefix)) return null
-        val path = RSCMUtil.constructPath(project, prefix) ?: return null
-        val vf = VirtualFileManager.getInstance().refreshAndFindFileByNioPath(path) ?: return null
-        val rscmFile =
-            PsiManager.getInstance(element.project).findFile(vf) as? RSCMFile ?: return null
-        val property = TextRange(0, 0)
-        return RSCMReference(rscmFile, element, property)
+        // The reference resolves the backing file itself, so no VFS refresh is needed to build it.
+        return RSCMReference(prefix, element, TextRange(0, 0))
     }
 
     private fun createBinaryReference(

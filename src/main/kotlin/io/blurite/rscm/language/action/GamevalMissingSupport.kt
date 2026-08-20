@@ -33,8 +33,8 @@ object GamevalMissingSupport {
             parseRef(raw)?.let { ref ->
                 if (!RSCMUtil.isValidPrefix(project, ref.prefix)) return@forEach
                 if (ref.key.isEmpty() || ref.key.contains('$')) return@forEach
-                val rscmFile = RSCMUtil.getOrCreateRSCMFile(project, ref.prefix) ?: return@forEach
-                if (RSCMUtil.findPropertiesFromProviders(rscmFile, ref.key).isEmpty()) {
+                // Map-only check: scanning a file for missing gamevals never builds gameval PSI.
+                if (!RSCMUtil.hasMapping(project, ref.prefix, ref.key)) {
                     refs.add(ref)
                 }
             }

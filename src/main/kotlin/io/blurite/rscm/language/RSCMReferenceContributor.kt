@@ -123,14 +123,11 @@ class RSCMReferenceContributor : PsiReferenceContributor() {
         // Original property reference logic
         val prefix = value.substringBefore(RSCMAnnotator.RSCM_SEPARATOR_STR)
         if (!RSCMUtil.isValidPrefix(project, prefix)) return PsiReference.EMPTY_ARRAY
-        
-        // Get or create RSCM file (handles both file-based and map-only prefixes)
-        val rscmFile = RSCMUtil.getOrCreateRSCMFile(project, prefix) ?: return PsiReference.EMPTY_ARRAY
-        
+
         if (prefix.length >= value.length) return PsiReference.EMPTY_ARRAY
         val property = TextRange(prefix.length + RSCMAnnotator.RSCM_SEPARATOR_STR.length + 1, value.length + 1)
 
-        var references: Array<PsiReference> = arrayOf(RSCMReference(rscmFile, element, property))
+        var references: Array<PsiReference> = arrayOf(RSCMReference(prefix, element, property))
         if (RSCMUtil.isReferentialMapping(project, prefix)) {
             val mappingReference = RSCMUtil.getMappingReference(project, prefix)
             val startOffset = "$prefix.".length + 1
@@ -155,8 +152,7 @@ class RSCMReferenceContributor : PsiReferenceContributor() {
     ): Array<PsiReference> {
         val project = element.project
         if (!RSCMUtil.isValidPrefix(project, prefix)) return PsiReference.EMPTY_ARRAY
-        val rscmFile = RSCMUtil.getOrCreateRSCMFile(project, prefix) ?: return PsiReference.EMPTY_ARRAY
         if (value.isEmpty()) return PsiReference.EMPTY_ARRAY
-        return arrayOf(RSCMReference(rscmFile, element, textRange))
+        return arrayOf(RSCMReference(prefix, element, textRange))
     }
 }

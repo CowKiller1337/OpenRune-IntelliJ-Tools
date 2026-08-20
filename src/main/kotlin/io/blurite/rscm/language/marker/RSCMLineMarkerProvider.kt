@@ -3,6 +3,7 @@ package io.blurite.rscm.language.marker
 import com.intellij.codeInsight.daemon.RelatedItemLineMarkerInfo
 import com.intellij.codeInsight.daemon.RelatedItemLineMarkerProvider
 import com.intellij.codeInsight.navigation.NavigationGutterIconBuilder
+import com.intellij.openapi.util.NotNullLazyValue
 import com.intellij.psi.PsiElement
 import dev.openrune.language.AlterConstantProvider
 import io.blurite.rscm.language.RSCMIcons
@@ -23,42 +24,19 @@ abstract class RSCMLineMarkerProvider : RelatedItemLineMarkerProvider() {
         val prefix = value.substringAfter("\"").substringBefore(RSCMAnnotator.RSCM_SEPARATOR_STR)
         val project = element.project
         if (!RSCMUtil.isValidPrefix(project, prefix)) return
-        
-        // Get or create RSCM file (handles both file-based and map-only prefixes)
-        val rscmFile = RSCMUtil.getOrCreateRSCMFile(project, prefix) ?: return
-        
+
         val possibleProperties = value.substring(prefix.length + RSCMAnnotator.RSCM_SEPARATOR_STR.length)
-        
-        // Get properties from providers (includes both file and map)
-        val properties = RSCMUtil.findPropertiesFromProviders(rscmFile, possibleProperties)
-        
-        if (properties.isEmpty()) return
-        
-        // Check if any properties are from Alter constant provider (temp_ files)
-        val hasAlterConstantProperties = properties.any { prop ->
-            val fileName = prop.containingFile.name
-            fileName.startsWith("temp_") && fileName.endsWith(".rscm")
-        }
-        
-        // Determine icon and tooltip based on source
+
+        // Map-only existence check - an unmapped literal gets no marker without touching PSI.
+        if (!RSCMUtil.hasMapping(project, prefix, possibleProperties)) return
+
+        // Source of the mapping decides the icon, again without loading properties.
+        val alterProvider = AlterConstantProvider.getInstance(project)
         val icon: javax.swing.Icon
         val tooltip: String
-        
-        if (hasAlterConstantProperties) {
-            // Check if any Alter constant properties are from TOML files
-            val alterProvider = AlterConstantProvider.getInstance(project)
-            val hasTomlProperties = properties.any { prop ->
-                val fileName = prop.containingFile.name
-                if (fileName.startsWith("temp_") && fileName.endsWith(".rscm")) {
-                    val propPrefix = fileName.removePrefix("temp_").removeSuffix(".rscm")
-                    val propKey = prop.key
-                    alterProvider.getTomlSourceFile(propPrefix, propKey) != null
-                } else {
-                    false
-                }
-            }
-            
-            if (hasTomlProperties) {
+
+        if (alterProvider.containsKey(prefix, possibleProperties)) {
+            if (alterProvider.getTomlSourceFile(prefix, possibleProperties) != null) {
                 // TOML file - use file icon, navigate to file
                 icon = RSCMIcons.FILE
                 tooltip = "Navigate to TOML file"
@@ -72,12 +50,20 @@ abstract class RSCMLineMarkerProvider : RelatedItemLineMarkerProvider() {
             icon = RSCMIcons.FILE
             tooltip = "Navigate to RSCM language property"
         }
-        
-        // Add the property to a collection of line marker info
+
+        // Targets are resolved lazily: the gameval PSI is only built if the user actually clicks the gutter
+        // icon, instead of for every mapped literal in every open file.
+        val targets =
+            NotNullLazyValue.lazy<Collection<PsiElement>> {
+                val rscmFile = RSCMUtil.getOrCreateRSCMFile(project, prefix)
+                    ?: return@lazy emptyList()
+                RSCMUtil.findPropertiesFromProviders(rscmFile, possibleProperties)
+            }
+
         val builder =
             NavigationGutterIconBuilder
                 .create(icon)
-                .setTargets(properties)
+                .setTargets(targets)
                 .setTooltipText(tooltip)
         result.add(builder.createLineMarkerInfo(element))
     }

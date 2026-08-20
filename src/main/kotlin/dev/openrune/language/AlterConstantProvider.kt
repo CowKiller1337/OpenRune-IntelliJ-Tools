@@ -1,79 +1,123 @@
 package dev.openrune.language
 
-import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.components.Service
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.openapi.vfs.newvfs.BulkFileListener
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.util.concurrency.AppExecutorUtil
+import io.blurite.rscm.language.RSCMUtil
 import io.blurite.rscm.language.provider.RSCMProvider
 import io.blurite.rscm.language.psi.RSCMProperty
 import io.blurite.rscm.settings.RSCMProjectSettings
+import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.nio.file.Path
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Provider that loads properties from .dat and .toml files for Alter constants.
  * - Decodes binary .dat files and provides properties from them.
  * - Parses gamevals.toml files with sections like [gamevals.prefix] where prefix becomes the table name.
- * Uses temporary virtual files so properties have proper virtual files for documentation/navigation.
- * 
+ *
+ * Data is held as plain string maps. PSI (a `temp_<prefix>.rscm` light file) is only materialized when a
+ * caller actually needs PSI elements - navigation, find usages, completion lookup elements. Highlighting,
+ * folding and resolve checks go through the map-only [containsKey] / [getValue] fast paths, which allocate
+ * nothing and never parse a file.
+ *
  * @author Auto-generated
  */
 @Service(Service.Level.PROJECT)
 class AlterConstantProvider(private val project: Project) : RSCMProvider {
-    
-    // Cached data loaded from .dat and .toml files - can be reloaded on file changes
-    // Format: prefix (table name) -> (key -> value)
-    private val datDataRef = AtomicReference<Map<String, Map<String, String>>>(loadAllFiles())
-    
-    // Track which keys come from TOML files (for navigation)
-    // Format: "prefix:key" -> TOML file path
-    private val tomlSourceFilesRef = AtomicReference<Map<String, String>>(loadTomlSourceFiles())
-    
-    // Track which keys come from .dat files (for navigation)
-    // Format: "prefix:key" -> Pair(dat file path, table name)
-    private val datSourceFilesRef = AtomicReference<Map<String, Pair<String, String>>>(loadDatSourceFiles())
-    
-    // Cache PSI properties per prefix to avoid recreating them
-    // Format: prefix -> List<RSCMProperty>
-    private val cachedProperties = mutableMapOf<String, List<RSCMProperty>>()
 
-    // Keyed lookup cache: prefix -> (key -> properties)
-    private val cachedPropertiesByKey = mutableMapOf<String, Map<String?, List<RSCMProperty>>>()
-    
-    // Track mappings directories for file watching
+    /**
+     * A file a set of gamevals came from. Instances are shared by every key loaded from that file, so
+     * source tracking costs one object per file instead of one entry per key.
+     */
+    private class GamevalSource(val path: String, val isToml: Boolean)
+
+    /**
+     * All gamevals for one prefix plus where each key came from.
+     *
+     * Nearly every prefix is loaded from a single file, so the common case stores one [uniformSource]
+     * reference for the whole table. The per-key map is only allocated if a prefix is genuinely split
+     * across files.
+     */
+    private class GamevalTable {
+        val entries = HashMap<String, String>()
+
+        private var uniformSource: GamevalSource? = null
+        private var mixedSources: HashMap<String, GamevalSource>? = null
+
+        fun put(key: String, value: String, source: GamevalSource) {
+            val mixed = mixedSources
+            if (mixed != null) {
+                mixed[key] = source
+            } else {
+                val uniform = uniformSource
+                if (uniform == null) {
+                    uniformSource = source
+                } else if (uniform !== source) {
+                    // Prefix spans more than one file - fall back to per-key tracking.
+                    val promoted = HashMap<String, GamevalSource>(entries.size + 1)
+                    for (existing in entries.keys) {
+                        promoted[existing] = uniform
+                    }
+                    promoted[key] = source
+                    mixedSources = promoted
+                    uniformSource = null
+                }
+            }
+            entries[key] = value
+        }
+
+        fun sourceOf(key: String): GamevalSource? {
+            if (!entries.containsKey(key)) return null
+            return mixedSources?.get(key) ?: uniformSource
+        }
+
+        /** Any source of the requested kind, used when a caller asks about a prefix without naming a key. */
+        fun anySource(toml: Boolean): GamevalSource? {
+            uniformSource?.let { return if (it.isToml == toml) it else null }
+            return mixedSources?.values?.firstOrNull { it.isToml == toml }
+        }
+    }
+
+    // prefix (table name) -> gamevals. Loaded lazily; a warm-up load is kicked off on a pooled thread.
+    private val tablesRef = AtomicReference<Map<String, GamevalTable>?>(null)
+    private val loadLock = Any()
+    private val reloadScheduled = AtomicBoolean(false)
+
     private val mappingsDirectories: List<String>
         get() = RSCMProjectSettings.getInstance(project).getEffectiveSettings().mappingsPaths.filter { it.isNotEmpty() }
-    
+
     private val fileManager: AlterConstantFileManager
         get() = AlterConstantFileManager.getInstance(project)
-    
-    // Helper to get current data (thread-safe)
-    private val datData: Map<String, Map<String, String>>
-        get() = datDataRef.get()
-    
-    private val tomlSourceFiles: Map<String, String>
-        get() = tomlSourceFilesRef.get()
-    
-    private val datSourceFiles: Map<String, Pair<String, String>>
-        get() = datSourceFilesRef.get()
-    
+
     init {
-        // Pre-cache properties for all prefixes to avoid lazy creation during typing/autocomplete
-        // This happens once on service initialization, not during typing
-        for (prefix in datData.keys) {
-            getCachedProperties(prefix)
-        }
-        
-        // Set up file watcher to reload on changes
+        // Warm the cache off the caller's thread so the first highlight pass does not pay for file I/O.
+        AppExecutorUtil.getAppExecutorService().execute { tables() }
         setupFileWatcher()
     }
-    
+
+    /**
+     * Gamevals for every prefix, loading them on first use.
+     */
+    private fun tables(): Map<String, GamevalTable> {
+        tablesRef.get()?.let { return it }
+        synchronized(loadLock) {
+            tablesRef.get()?.let { return it }
+            val loaded = loadAll()
+            tablesRef.set(loaded)
+            return loaded
+        }
+    }
+
     /**
      * Set up file watcher to reload mappings when .dat or .toml files change.
      */
@@ -83,419 +127,248 @@ class AlterConstantProvider(private val project: Project) : RSCMProvider {
             override fun after(events: MutableList<out VFileEvent>) {
                 val directories = mappingsDirectories
                 if (directories.isEmpty()) return
-                
-                var shouldReload = false
+
                 val normalizedDirs = directories.map { File(it).absolutePath.normalizePath() }
-                
-                for (event in events) {
-                    val file = event.file ?: continue
-                    val filePath = file.path.normalizePath()
-                    
-                    // Check if the file is in any of our mappings directories
-                    for (dirPath in normalizedDirs) {
-                        if (filePath.startsWith(dirPath)) {
-                            // Check if it's a .dat or .toml file
-                            if (filePath.endsWith(".dat") || filePath.endsWith(".toml")) {
-                                shouldReload = true
-                                break
-                            }
-                        }
-                    }
-                    if (shouldReload) break
+                val shouldReload = events.any { event ->
+                    val filePath = event.file?.path?.normalizePath() ?: return@any false
+                    (filePath.endsWith(".dat") || filePath.endsWith(".toml")) &&
+                        normalizedDirs.any { filePath.startsWith(it) }
                 }
-                
+
                 if (shouldReload) {
-                    // Reload on background thread to avoid blocking UI
-                    AppExecutorUtil.getAppExecutorService().execute {
-                        reloadMappings()
-                    }
+                    scheduleReload()
                 }
             }
         })
     }
-    
+
     /**
      * Normalize path separators for comparison (handles Windows/Unix differences).
      */
-    private fun String.normalizePath(): String {
-        return this.replace("\\", "/").lowercase()
+    private fun String.normalizePath(): String = replace('\\', '/').lowercase()
+
+    /**
+     * Coalesce the burst of VFS events a single save produces into one reload.
+     */
+    private fun scheduleReload() {
+        if (!reloadScheduled.compareAndSet(false, true)) return
+        AppExecutorUtil.getAppScheduledExecutorService().schedule({
+            reloadScheduled.set(false)
+            runReload()
+        }, RELOAD_DELAY_MS, TimeUnit.MILLISECONDS)
     }
-    
+
     /**
      * Reload all mappings from files and clear cache.
-     * Can be called from any thread - will handle threading internally.
+     * Can be called from any thread - the work happens on a pooled thread.
      */
     fun reloadMappings() {
-        // Run on background thread to avoid blocking UI
-        AppExecutorUtil.getAppExecutorService().execute {
-            // Load new data (file I/O, safe on background thread)
-            val newData = loadAllFiles()
-            val newTomlSources = loadTomlSourceFiles()
-            val newDatSources = loadDatSourceFiles()
-            
-            // Update references atomically
-            datDataRef.set(newData)
-            tomlSourceFilesRef.set(newTomlSources)
-            datSourceFilesRef.set(newDatSources)
-            
-            // Clear cached PSI properties - they'll be recreated on next access
-            synchronized(cachedProperties) {
-                cachedProperties.clear()
-                cachedPropertiesByKey.clear()
-            }
-            
-            // Clear file manager's temp file cache as well
-            fileManager.clearCache()
-            
-            // Pre-cache properties for all prefixes again (PSI operations need read action)
-            ReadAction.run<RuntimeException> {
-                for (prefix in newData.keys) {
-                    getCachedProperties(prefix)
-                }
-            }
-        }
+        AppExecutorUtil.getAppExecutorService().execute { runReload() }
     }
-    
-    /**
-     * Load all .dat and .toml files from all mappings directories.
-     */
-    private fun loadAllFiles(): Map<String, Map<String, String>> {
-        val mappings = mutableMapOf<String, MutableMap<String, String>>()
-        val directories = mappingsDirectories
-        
-        if (directories.isEmpty()) {
-            return emptyMap()
+
+    private fun runReload() {
+        if (project.isDisposed) return
+        val reloaded = try {
+            loadAll()
+        } catch (e: Exception) {
+            LOG.warn("Failed to reload gameval mappings", e)
+            return
         }
-        
-        // Load from all directories
-        for (mappingDirectory in directories) {
-            val dir = Path.of(mappingDirectory).toFile()
-            if (!dir.exists() || !dir.isDirectory) {
-                continue
-            }
-            
-            // Load .dat files
-            val datFiles = dir.listFiles { file -> file.isFile && file.extension == "dat" }
-            datFiles?.forEach { datFile ->
-                try {
-                    decodeGameValDat(datFile, mappings)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }
-            
-            // Load .toml files (find all gamevals.toml files recursively)
-            findGameValsTomlFiles(dir).forEach { tomlFile ->
-                try {
-                    parseGameValsToml(tomlFile, mappings)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }
-        }
-        
-        return mappings
+        tablesRef.set(reloaded)
+        // Drop stale light PSI files; they are rebuilt on demand for the prefixes that are actually used.
+        fileManager.clearCache()
     }
-    
+
     /**
-     * Track which keys come from TOML files for navigation purposes.
-     * Tracks at the key level, not prefix level, so we can navigate to the exact file containing each key.
+     * Load every .dat and gamevals.toml file under the configured mappings directories in a single pass,
+     * collecting values and their source file at the same time.
      */
-    private fun loadTomlSourceFiles(): Map<String, String> {
-        val tomlSources = mutableMapOf<String, String>()
-        val directories = mappingsDirectories
-        
-        if (directories.isEmpty()) {
-            return emptyMap()
-        }
-        
-        // Search all directories
-        for (mappingDirectory in directories) {
-            val dir = Path.of(mappingDirectory).toFile()
-            if (!dir.exists() || !dir.isDirectory) {
-                continue
-            }
-            
-            // Find all gamevals.toml files recursively and track which keys they contain
-            findGameValsTomlFiles(dir).forEach { tomlFile ->
-                try {
-                    val lines = tomlFile.readLines()
-                    var currentPrefix: String? = null
-                    
-                    for (line in lines) {
-                        val trimmed = line.trim()
-                        
-                        // Skip empty lines and comments
-                        if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                            continue
-                        }
-                        
-                        // Check for section header: [gamevals.prefix]
-                        val sectionMatch = Regex("""^\[gamevals\.([^\]]+)\]$""").find(trimmed)
-                        if (sectionMatch != null) {
-                            currentPrefix = sectionMatch.groupValues[1]
-                            continue
-                        }
-                        
-                        // Parse key-value pairs and track which file each key comes from
-                        if (currentPrefix != null && trimmed.contains("=")) {
-                            val parts = trimmed.split("=", limit = 2)
-                            if (parts.size == 2) {
-                                val key = parts[0].trim()
-                                // Track "prefix:key" -> TOML file path
-                                val keyPath = "$currentPrefix:$key"
-                                tomlSources[keyPath] = tomlFile.absolutePath
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }
-        }
-        
-        return tomlSources
-    }
-    
-    /**
-     * Decode a .dat file and populate the mappings map.
-     */
-    private fun decodeGameValDat(datFile: File, mappings: MutableMap<String, MutableMap<String, String>>) {
-        DataInputStream(FileInputStream(datFile)).use { input ->
-            val tableCount = input.readInt()
-            
-            repeat(tableCount) {
-                val nameLength = input.readShort().toInt()
-                val nameBytes = ByteArray(nameLength)
-                input.readFully(nameBytes)
-                val tableName = String(nameBytes, Charsets.UTF_8)
-                
-                val itemCount = input.readInt()
-                mappings.putIfAbsent(tableName, mutableMapOf())
-                val tableMap = mappings[tableName]!!
-                
-                repeat(itemCount) {
-                    val itemLength = input.readShort().toInt()
-                    val itemBytes = ByteArray(itemLength)
-                    input.readFully(itemBytes)
-                    val itemString = String(itemBytes, Charsets.UTF_8).split("=")
-                    
-                    if (itemString.size >= 2) {
-                        val key = itemString[0]
-                        val value = itemString[1]
-                        tableMap[key] = value
-                    }
-                }
-            }
-        }
-    }
-    
-    /**
-     * Track which keys come from .dat files and which table they're in.
-     * Format: "prefix:key" -> Pair(dat file path, table name)
-     */
-    private fun loadDatSourceFiles(): Map<String, Pair<String, String>> {
+    private fun loadAll(): Map<String, GamevalTable> {
         val directories = mappingsDirectories
         if (directories.isEmpty()) return emptyMap()
-        
-        val datSources = mutableMapOf<String, Pair<String, String>>()
-        
-        // Search all directories
+
+        val tables = HashMap<String, GamevalTable>()
         for (mappingDirectory in directories) {
             val dir = Path.of(mappingDirectory).toFile()
-            if (!dir.exists() || !dir.isDirectory) continue
-            
-            dir.listFiles { it.isFile && it.extension == "dat" }?.forEach { datFile ->
+            if (!dir.isDirectory) continue
+
+            dir.listFiles { file: File -> file.isFile && file.extension == "dat" }?.forEach { datFile ->
                 try {
-                    val filePath = datFile.absolutePath
-                    DataInputStream(FileInputStream(datFile)).use { input ->
-                        val tableCount = input.readInt()
-                        
-                        repeat(tableCount) {
-                            val nameLength = input.readShort().toInt()
-                            val nameBytes = ByteArray(nameLength)
-                            input.readFully(nameBytes)
-                            val tableName = String(nameBytes, Charsets.UTF_8)
-                            
-                            val itemCount = input.readInt()
-                            repeat(itemCount) {
-                                val itemLength = input.readShort().toInt()
-                                val itemBytes = ByteArray(itemLength)
-                                input.readFully(itemBytes)
-                                val itemString = String(itemBytes, Charsets.UTF_8)
-                                
-                                // Find the key (part before =)
-                                val equalsIndex = itemString.indexOf('=')
-                                if (equalsIndex > 0) {
-                                    val key = itemString.substring(0, equalsIndex)
-                                    // Track "prefix:key" -> (dat file path, table name)
-                                    datSources["$tableName:$key"] = Pair(filePath, tableName)
-                                }
-                            }
-                        }
-                    }
+                    decodeGameValDat(datFile, tables)
                 } catch (e: Exception) {
-                    // Log but continue processing other files
-                    e.printStackTrace()
+                    LOG.warn("Failed to decode gameval file ${datFile.path}", e)
+                }
+            }
+
+            forEachGameValsToml(dir) { tomlFile ->
+                try {
+                    parseGameValsToml(tomlFile, tables)
+                } catch (e: Exception) {
+                    LOG.warn("Failed to parse gameval file ${tomlFile.path}", e)
                 }
             }
         }
-        
-        return datSources
+        return tables
     }
-    
+
     /**
-     * Find all gamevals.toml files recursively in a directory.
+     * Decode a .dat file into [tables].
+     *
+     * The stream is buffered and the entry byte buffer is reused, so a file with tens of thousands of
+     * entries costs a handful of reads instead of one syscall and one array per field.
      */
-    private fun findGameValsTomlFiles(directory: File): List<File> {
-        val gameValsFiles = mutableListOf<File>()
-        
-        fun searchDir(dir: File) {
-            if (!dir.exists() || !dir.isDirectory) {
-                return
-            }
-            
-            // Check files in current directory
-            dir.listFiles()?.forEach { file ->
-                if (file.isFile && file.name == "gamevals.toml") {
-                    gameValsFiles.add(file)
-                } else if (file.isDirectory) {
-                    // Recursively search subdirectories
-                    searchDir(file)
+    private fun decodeGameValDat(datFile: File, tables: MutableMap<String, GamevalTable>) {
+        val source = GamevalSource(datFile.absolutePath, isToml = false)
+        DataInputStream(BufferedInputStream(FileInputStream(datFile), READ_BUFFER_BYTES)).use { input ->
+            var buffer = ByteArray(256)
+            val tableCount = input.readInt()
+
+            repeat(tableCount) {
+                val nameLength = input.readUnsignedShort()
+                if (nameLength > buffer.size) buffer = ByteArray(nameLength)
+                input.readFully(buffer, 0, nameLength)
+                val tableName = String(buffer, 0, nameLength, Charsets.UTF_8)
+
+                val itemCount = input.readInt()
+                val table = tables.getOrPut(tableName) { GamevalTable() }
+
+                repeat(itemCount) {
+                    val itemLength = input.readUnsignedShort()
+                    if (itemLength > buffer.size) buffer = ByteArray(itemLength)
+                    input.readFully(buffer, 0, itemLength)
+                    val entry = String(buffer, 0, itemLength, Charsets.UTF_8)
+
+                    val equalsIndex = entry.indexOf('=')
+                    if (equalsIndex > 0) {
+                        table.put(
+                            entry.substring(0, equalsIndex),
+                            entry.substring(equalsIndex + 1),
+                            source,
+                        )
+                    }
                 }
             }
         }
-        
-        searchDir(directory)
-        return gameValsFiles
     }
-    
+
     /**
-     * Parse a gamevals.toml file and populate the mappings map.
+     * Visit every gamevals.toml file under [root]. Iterative so a deep mappings tree cannot blow the stack.
+     */
+    private fun forEachGameValsToml(root: File, action: (File) -> Unit) {
+        val pending = ArrayDeque<File>()
+        pending.addLast(root)
+        while (pending.isNotEmpty()) {
+            val dir = pending.removeLast()
+            val children = dir.listFiles() ?: continue
+            for (child in children) {
+                if (child.isDirectory) {
+                    pending.addLast(child)
+                } else if (child.name == GAMEVALS_TOML) {
+                    action(child)
+                }
+            }
+        }
+    }
+
+    /**
+     * Parse a gamevals.toml file into [tables].
      * Format: [gamevals.prefix] sections where prefix becomes the table name.
      * Example: [gamevals.dbrows] -> prefix is "dbrows"
      * If the same prefix appears in multiple files, keys are merged (last value wins for duplicates).
      */
-    private fun parseGameValsToml(tomlFile: File, mappings: MutableMap<String, MutableMap<String, String>>) {
-        val lines = tomlFile.readLines()
-        var currentPrefix: String? = null
-        
-        for (line in lines) {
-            val trimmed = line.trim()
-            
-            // Skip empty lines and comments
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                continue
+    private fun parseGameValsToml(tomlFile: File, tables: MutableMap<String, GamevalTable>) {
+        val source = GamevalSource(tomlFile.absolutePath, isToml = true)
+        var table: GamevalTable? = null
+
+        // Streamed instead of readLines() so a large gamevals file is never fully held in memory.
+        tomlFile.forEachLine { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty() || line[0] == '#') return@forEachLine
+
+            if (line[0] == '[') {
+                table = sectionPrefix(line)?.let { prefix -> tables.getOrPut(prefix) { GamevalTable() } }
+                return@forEachLine
             }
-            
-            // Check for section header: [gamevals.prefix]
-            val sectionMatch = Regex("""^\[gamevals\.([^\]]+)\]$""").find(trimmed)
-            if (sectionMatch != null) {
-                currentPrefix = sectionMatch.groupValues[1]
-                mappings.putIfAbsent(currentPrefix, mutableMapOf())
-                continue
-            }
-            
-            // Parse key-value pairs: key=value
-            if (currentPrefix != null && trimmed.contains("=")) {
-                val parts = trimmed.split("=", limit = 2)
-                if (parts.size == 2) {
-                    val key = parts[0].trim()
-                    val value = parts[1].trim()
-                    mappings[currentPrefix]?.put(key, value)
-                }
+
+            val current = table ?: return@forEachLine
+            val equalsIndex = line.indexOf('=')
+            if (equalsIndex > 0) {
+                current.put(
+                    line.substring(0, equalsIndex).trim(),
+                    line.substring(equalsIndex + 1).trim(),
+                    source,
+                )
             }
         }
-    }
-    
-    /**
-     * Get or create cached PSI properties for a prefix.
-     * This caches the PSI properties to avoid expensive PSI file creation/parsing.
-     * Thread-safe: uses synchronized block for cache access.
-     */
-    private fun getCachedProperties(prefix: String): List<RSCMProperty> {
-        // Check cache first (with synchronization)
-        synchronized(cachedProperties) {
-            cachedProperties[prefix]?.let { return it }
-        }
-        
-        // Not in cache, create it
-        val prefixData = datData[prefix] ?: return emptyList()
-        val properties = fileManager.getAllProperties(prefix, prefixData)
-        
-        // Store in cache (with synchronization)
-        synchronized(cachedProperties) {
-            cachedProperties[prefix] = properties
-            cachedPropertiesByKey[prefix] = properties.groupBy { it.key }
-        }
-        
-        return properties
     }
 
-    private fun getCachedPropertiesByKey(prefix: String): Map<String?, List<RSCMProperty>> {
-        synchronized(cachedProperties) {
-            cachedPropertiesByKey[prefix]?.let { return it }
-        }
-        getCachedProperties(prefix)
-        synchronized(cachedProperties) {
-            return cachedPropertiesByKey[prefix] ?: emptyMap()
-        }
+    /**
+     * Extract `prefix` from a `[gamevals.prefix]` header, or null for any other section.
+     * Hand-rolled because this runs per line and a Regex match here allocates a matcher per line.
+     */
+    private fun sectionPrefix(line: String): String? {
+        if (!line.startsWith(SECTION_PREFIX) || !line.endsWith("]")) return null
+        val prefix = line.substring(SECTION_PREFIX.length, line.length - 1)
+        if (prefix.isEmpty() || prefix.indexOf(']') >= 0) return null
+        return prefix
     }
-    
+
     override fun getAllProperties(prefix: String): List<RSCMProperty> {
-        if (!datData.containsKey(prefix)) return emptyList()
-        // Return cached properties - no PSI creation on every call
-        return getCachedProperties(prefix)
+        val table = tables()[prefix] ?: return emptyList()
+        val file = fileManager.getOrCreateTempFile(prefix, table.entries) ?: return emptyList()
+        return RSCMUtil.findProperties(file)
     }
-    
+
     override fun getProperties(prefix: String, key: String): List<RSCMProperty> {
-        if (!datData.containsKey(prefix)) return emptyList()
-        return getCachedPropertiesByKey(prefix)[key].orEmpty()
+        val table = tables()[prefix] ?: return emptyList()
+        // Map check first: an unresolved key never builds PSI.
+        if (!table.entries.containsKey(key)) return emptyList()
+        val file = fileManager.getOrCreateTempFile(prefix, table.entries) ?: return emptyList()
+        return RSCMUtil.findProperties(file, key)
     }
-    
-    override fun supportsPrefix(prefix: String): Boolean {
-        return datData.containsKey(prefix)
-    }
-    
+
+    override fun supportsPrefix(prefix: String): Boolean = tables().containsKey(prefix)
+
+    override fun containsKey(prefix: String, key: String): Boolean =
+        tables()[prefix]?.entries?.containsKey(key) == true
+
+    override fun getValue(prefix: String, key: String): String? = tables()[prefix]?.entries?.get(key)
+
+    override fun getKeys(prefix: String): Collection<String> = tables()[prefix]?.entries?.keys ?: emptyList()
+
     /**
      * Get data for a prefix (used for navigation dialog).
      */
-    fun getHardcodedDataForPrefix(prefix: String): Map<String, String>? {
-        return datData[prefix]
-    }
-    
+    fun getHardcodedDataForPrefix(prefix: String): Map<String, String>? = tables()[prefix]?.entries
+
     /**
      * Get the TOML source file path for a specific key in a prefix, if it comes from a TOML file.
      * Returns null if the key comes from a .dat file.
      */
     fun getTomlSourceFile(prefix: String, key: String? = null): String? {
-        if (key != null) {
-            // Look up specific key: "prefix:key"
-            val keyPath = "$prefix:$key"
-            return tomlSourceFiles[keyPath]
-        }
-        // Fallback: check if any key from this prefix comes from a TOML file
-        return tomlSourceFiles.entries.firstOrNull { it.key.startsWith("$prefix:") }?.value
+        val table = tables()[prefix] ?: return null
+        val source = if (key != null) table.sourceOf(key) else table.anySource(toml = true)
+        return if (source != null && source.isToml) source.path else null
     }
-    
+
     /**
      * Get the .dat source file path and table name for a specific key in a prefix, if it comes from a .dat file.
      * Returns null if the key comes from a TOML file.
      */
     fun getDatSourceFile(prefix: String, key: String? = null): Pair<String, String>? {
-        if (key != null) {
-            // Look up specific key: "prefix:key"
-            val keyPath = "$prefix:$key"
-            return datSourceFiles[keyPath]
-        }
-        // Fallback: check if any key from this prefix comes from a .dat file
-        return datSourceFiles.entries.firstOrNull { it.key.startsWith("$prefix:") }?.value
+        val table = tables()[prefix] ?: return null
+        val source = if (key != null) table.sourceOf(key) else table.anySource(toml = false)
+        return if (source != null && !source.isToml) source.path to prefix else null
     }
-    
+
     companion object {
-        fun getInstance(project: Project): AlterConstantProvider {
-            return project.getService(AlterConstantProvider::class.java)
-        }
+        private val LOG = Logger.getInstance(AlterConstantProvider::class.java)
+        private const val SECTION_PREFIX = "[gamevals."
+        private const val GAMEVALS_TOML = "gamevals.toml"
+        private const val READ_BUFFER_BYTES = 1 shl 16
+        private const val RELOAD_DELAY_MS = 300L
+
+        fun getInstance(project: Project): AlterConstantProvider =
+            project.getService(AlterConstantProvider::class.java)
     }
 }
-

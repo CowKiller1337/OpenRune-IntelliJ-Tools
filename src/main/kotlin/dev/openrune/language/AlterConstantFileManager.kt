@@ -4,83 +4,79 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.project.Project
 import com.intellij.psi.PsiFileFactory
 import io.blurite.rscm.language.RSCMFileType
+import io.blurite.rscm.language.RSCMUtil
 import io.blurite.rscm.language.psi.RSCMFile
 import io.blurite.rscm.language.psi.RSCMProperty
-import com.intellij.psi.util.PsiTreeUtil
+import java.lang.ref.SoftReference
 
 /**
  * Manages temporary virtual files for Alter constant-based RSCM properties.
  * Creates files like "temp_items.rscm" that contain all Alter constant properties for a prefix.
- * 
+ *
+ * A gameval prefix can hold tens of thousands of entries, so the parsed PSI tree for one prefix is
+ * expensive. Files are built on demand and held through [SoftReference], letting the GC reclaim prefixes
+ * the user has stopped touching instead of pinning every prefix for the life of the project.
+ *
  * @author Auto-generated
  */
 @Service(Service.Level.PROJECT)
 class AlterConstantFileManager(private val project: Project) {
-    
-    private val tempFiles = mutableMapOf<String, RSCMFile>()
-    
+
+    private val tempFiles = mutableMapOf<String, SoftReference<RSCMFile>>()
+
     /**
      * Get or create a temporary virtual file for the given prefix.
      * The file will contain all Alter constant properties for that prefix.
      */
     fun getOrCreateTempFile(prefix: String, properties: Map<String, String>): RSCMFile? {
-        // Check if we already have this file cached (thread-safe)
         synchronized(tempFiles) {
-            val existingFile = tempFiles[prefix]
-            if (existingFile != null && existingFile.isValid) {
-                return existingFile
+            val cached = tempFiles[prefix]?.get()
+            if (cached != null && cached.isValid) {
+                return cached
             }
         }
-        
-        // Create the file content from all properties
-        val fileContent = properties.entries
-            .joinToString("\n") { (key, value) -> "$key=$value" }
-        
-        // Create PSI file from text - PsiFileFactory will create a LightVirtualFile automatically
+
         val fileName = "temp_$prefix.${RSCMFileType.INSTANCE.defaultExtension}"
         val psiFile = PsiFileFactory.getInstance(project)
-            .createFileFromText(fileName, RSCMFileType.INSTANCE, fileContent) as? RSCMFile
-        
+            .createFileFromText(fileName, RSCMFileType.INSTANCE, buildContent(properties)) as? RSCMFile
+
         if (psiFile != null) {
-            // Cache it (thread-safe)
             synchronized(tempFiles) {
-                tempFiles[prefix] = psiFile
+                tempFiles[prefix] = SoftReference(psiFile)
             }
         }
-        
+
         return psiFile
     }
-    
+
+    /**
+     * Render `key=value` lines without the intermediate list and per-entry strings `joinToString` builds.
+     */
+    private fun buildContent(properties: Map<String, String>): String {
+        val builder = StringBuilder(properties.size * ESTIMATED_LINE_LENGTH)
+        for ((key, value) in properties) {
+            if (builder.isNotEmpty()) builder.append('\n')
+            builder.append(key).append('=').append(value)
+        }
+        return builder.toString()
+    }
+
     /**
      * Get all properties from the temporary file for a prefix.
      */
     fun getAllProperties(prefix: String, properties: Map<String, String>): List<RSCMProperty> {
         val rscmFile = getOrCreateTempFile(prefix, properties) ?: return emptyList()
-        val result = mutableListOf<RSCMProperty>()
-        val psiProperties = PsiTreeUtil.getChildrenOfType(rscmFile, RSCMProperty::class.java)
-        if (psiProperties != null) {
-            result.addAll(psiProperties)
-        }
-        return result
+        return RSCMUtil.findProperties(rscmFile)
     }
-    
+
     /**
      * Get a specific property from the temporary file for a prefix.
      */
     fun getProperty(prefix: String, key: String, properties: Map<String, String>): List<RSCMProperty> {
         val rscmFile = getOrCreateTempFile(prefix, properties) ?: return emptyList()
-        val result = mutableListOf<RSCMProperty>()
-        val psiProperties = PsiTreeUtil.getChildrenOfType(rscmFile, RSCMProperty::class.java)
-        if (psiProperties != null) {
-            for (property in psiProperties) {
-                if (key == property.key) {
-                    result.add(property)
-                }
-            }
-        }
-        return result
+        return RSCMUtil.findProperties(rscmFile, key)
     }
-    
+
     /**
      * Clear the cache of temp files (called when source files change).
      */
@@ -89,11 +85,11 @@ class AlterConstantFileManager(private val project: Project) {
             tempFiles.clear()
         }
     }
-    
+
     companion object {
-        fun getInstance(project: Project): AlterConstantFileManager {
-            return project.getService(AlterConstantFileManager::class.java)
-        }
+        private const val ESTIMATED_LINE_LENGTH = 24
+
+        fun getInstance(project: Project): AlterConstantFileManager =
+            project.getService(AlterConstantFileManager::class.java)
     }
 }
-

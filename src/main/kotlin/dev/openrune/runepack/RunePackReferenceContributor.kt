@@ -298,8 +298,7 @@ class RunePackDbTableReference(
     override fun getVariants(): Array<Any> =
         RSCMProviderManager
             .getInstance(element.project)
-            .getAllProperties("dbtable")
-            .mapNotNull { it.key }
+            .getKeys("dbtable")
             .distinct()
             .map {
                 LookupElementBuilder.create(it).withIcon(RunePackIcons.FILE).withTypeText("dbtable")
@@ -325,14 +324,15 @@ class RunePackDbColumnReference(
         val needle = "$table:"
         return RSCMProviderManager
             .getInstance(element.project)
-            .getAllProperties("dbcol")
-            .mapNotNull { it.key }
+            .getKeys("dbcol")
+            .asSequence()
             .filter { it.startsWith(needle) }
             .map { it.substringAfter(':') }
             .distinct()
             .map {
                 LookupElementBuilder.create(it).withIcon(RunePackIcons.FILE).withTypeText("dbcol.$table")
-            }.toTypedArray()
+            }.toList()
+            .toTypedArray()
     }
 }
 

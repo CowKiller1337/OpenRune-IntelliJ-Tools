@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "io.blurite"
-version = "1.0"
+version = "1.1"
 
 repositories {
     maven(url = "https://oss.sonatype.org/content/repositories/snapshots/")
@@ -53,8 +53,11 @@ java {
 intellijPlatform {
     pluginConfiguration {
         name = "OpenRune"
-        version = "2025.2"
-        changeNotes.set("Add support for comments in RSCM files")
+        version = project.version.toString()
+        changeNotes.set(
+            "Gameval lookups are now map-backed: highlighting, folding and gutter markers no longer " +
+                "build PSI for every mapping, and gameval files are loaded lazily in a single pass."
+        )
     }
 
     pluginVerification {

@@ -47,9 +47,8 @@ class RSCMFoldingBuilder :
             if (!RSCMUtil.isValidPrefix(project, prefix)) continue
 
             val key = value.substring(separatorIndex + separator.length)
-            val rscmFile = RSCMUtil.getOrCreateRSCMFile(project, prefix) ?: continue
-            val properties = RSCMUtil.findPropertiesFromProviders(rscmFile, key)
-            if (properties.size != 1) continue
+            // Map-only lookup: folding a file full of gamevals never materializes their PSI.
+            if (RSCMUtil.mappingCount(project, prefix, key) != 1) continue
 
             val group = groups.getOrPut(prefix) { FoldingGroup.newGroup(prefix) }
             descriptors.add(
@@ -81,8 +80,7 @@ class RSCMFoldingBuilder :
         if (!RSCMUtil.isValidPrefix(project, prefix)) return retTxt
 
         val key = value.substring(separatorIndex + separator.length)
-        val rscmFile = RSCMUtil.getOrCreateRSCMFile(project, prefix) ?: return retTxt
-        val place = RSCMUtil.findPropertiesFromProviders(rscmFile, key).firstOrNull()?.value ?: return retTxt
+        val place = RSCMUtil.mappingValue(project, prefix, key) ?: return retTxt
 
         return place.replace("\n", "\\n").replace("\"", "\\\"")
     }

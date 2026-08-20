@@ -214,12 +214,7 @@ class RunePackCompletionContributor : CompletionContributor() {
         mgr: RSCMProviderManager,
         insertPrefix: String = "",
     ) {
-        val tables =
-            mgr
-                .getAllProperties("dbtable")
-                .mapNotNull { it.key }
-                .distinct()
-                .sorted()
+        val tables = mgr.getKeys("dbtable").distinct().sorted()
         for (table in tables) {
             val lookup = insertPrefix + table
             result.addElement(
@@ -250,12 +245,13 @@ class RunePackCompletionContributor : CompletionContributor() {
         val needle = "$table:"
         val columns =
             mgr
-                .getAllProperties("dbcol")
-                .mapNotNull { it.key }
+                .getKeys("dbcol")
+                .asSequence()
                 .filter { it.startsWith(needle) }
                 .map { it.substringAfter(':') }
                 .distinct()
                 .sorted()
+                .toList()
         for (col in columns) {
             result.addElement(
                 LookupElementBuilder

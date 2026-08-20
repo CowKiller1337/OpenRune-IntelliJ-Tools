@@ -19,6 +19,7 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import java.awt.BorderLayout
 import java.beans.PropertyChangeListener
+import java.io.BufferedInputStream
 import java.io.DataInputStream
 import javax.swing.*
 import javax.swing.event.ListSelectionEvent
@@ -38,6 +39,8 @@ class DatFileEditor(
         val SELECTED_TABLE_KEY = Key.create<String>("dat.file.selected.table")
         // Key to store the key name to navigate to when opening the file
         val SELECTED_KEY_KEY = Key.create<String>("dat.file.selected.key")
+
+        private const val READ_BUFFER_BYTES = 1 shl 16
     }
     
     // Data structure: table name -> list of key-value pairs (immutable for safety)
@@ -204,22 +207,24 @@ class DatFileEditor(
     private fun decodeGameValsFromFile(): Map<String, List<String>> {
         return try {
             val data = mutableMapOf<String, MutableList<String>>()
-            DataInputStream(file.inputStream).use { input ->
+            DataInputStream(BufferedInputStream(file.inputStream, READ_BUFFER_BYTES)).use { input ->
                 val tableCount = input.readInt()
-                
+                // One reused buffer instead of a fresh ByteArray per name and per entry.
+                var buffer = ByteArray(256)
+
                 repeat(tableCount) {
-                    val nameLength = input.readShort().toInt()
-                    val nameBytes = ByteArray(nameLength)
-                    input.readFully(nameBytes)
-                    val tableName = String(nameBytes, Charsets.UTF_8)
-                    
+                    val nameLength = input.readUnsignedShort()
+                    if (nameLength > buffer.size) buffer = ByteArray(nameLength)
+                    input.readFully(buffer, 0, nameLength)
+                    val tableName = String(buffer, 0, nameLength, Charsets.UTF_8)
+
                     val itemCount = input.readInt()
                     val items = ArrayList<String>(itemCount) // Pre-size list
                     repeat(itemCount) {
-                        val itemLength = input.readShort().toInt()
-                        val itemBytes = ByteArray(itemLength)
-                        input.readFully(itemBytes)
-                        items.add(String(itemBytes, Charsets.UTF_8))
+                        val itemLength = input.readUnsignedShort()
+                        if (itemLength > buffer.size) buffer = ByteArray(itemLength)
+                        input.readFully(buffer, 0, itemLength)
+                        items.add(String(buffer, 0, itemLength, Charsets.UTF_8))
                     }
                     data[tableName] = items
                 }
